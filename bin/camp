@@ -1,0 +1,146 @@
+#!/bin/bash
+set -euo pipefail
+
+socket=${CAMP_SOCKET:-basecamp}
+tmux_bin=${CAMP_TMUX:-tmux}
+basecamp=$HOME/basecamp
+
+usage() {
+    cat <<'HELP'
+Usage: camp
+       camp start NAME DIRECTORY [TASK]
+       camp list
+       camp open NAME
+       camp read NAME [LINES]
+       camp send NAME MESSAGE
+       camp close NAME
+
+With no arguments, create ~/basecamp if missing and open its coordinator in tmux.
+Run Freehand there, continuing the latest conversation or starting one if needed.
+No instruction files, work lists, skills, or other workspace files are generated.
+Repeated calls attach to the same coordinator without starting another one.
+
+start: launch an independent interactive Freehand worker in the background.
+Names use letters, digits, hyphens, or underscores. DIRECTORY must exist.
+Prepare a repository worktree first for code edits; camp does not create one.
+
+open: interact directly; Ctrl-b d detaches without stopping the worker.
+      Ctrl-b s chooses another worker on the same tmux server.
+read: inspect recent terminal output, not a verified task-status report.
+send: paste a message and press Enter; prefer open for approvals or steering.
+close: remove an exited terminal; refuses to terminate a live worker.
+
+Workers remain interactive after answering. No automatic retries, cleanup,
+posting, merging, or worktree removal. Each worker uses Freehand's saved sessions.
+HELP
+}
+
+fail() { printf 'camp: %s\n' "$*" >&2; exit 1; }
+tm() { "$tmux_bin" -L "$socket" "$@"; }
+valid_name() { [[ $1 =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]] || fail 'Invalid worker name.'; }
+require_worker() { valid_name "$1"; tm has-session -t "=$1" 2>/dev/null || fail "No worker named $1."; }
+
+start_terminal() {
+    local name=$1 cwd=$2 command=$3 setup
+    printf -v setup '%q -L %q set-option -w remain-on-exit on; ' "$tmux_bin" "$socket"
+    printf -v command '%sexec /bin/bash -lc %q' "$setup" "exec $command"
+    if [[ ${4:-} == respawn ]]; then
+        tm respawn-pane -t "=$name:0.0" -c "$cwd" "$command"
+    else
+        tm new-session -d -s "$name" -n freehand -c "$cwd" -x 160 -y 48 "$command"
+    fi
+}
+
+enter() {
+    local name=$1 server_socket
+    if [[ -n ${TMUX:-} ]]; then
+        server_socket=$(tm display-message -p '#{socket_path}')
+        [[ ${TMUX%%,*} == "$server_socket" ]] || fail 'Detach from the other tmux server, then run camp.'
+        exec "$tmux_bin" -L "$socket" switch-client -t "=$name"
+    fi
+    exec "$tmux_bin" -L "$socket" attach-session -t "=$name"
+}
+
+case ${1:-workspace} in
+    workspace)
+        [[ $# -eq 0 ]] || { usage >&2; exit 2; }
+        mkdir -p -- "$basecamp"
+        action=attach
+        if ! tm has-session -t '=basecamp' 2>/dev/null; then
+            action=create
+        elif [[ $(tm display-message -p -t '=basecamp:0.0' '#{pane_dead}') == 1 ]]; then
+            action=respawn
+        fi
+        if [[ $action != attach ]]; then
+            freehand_bin=$(command -v freehand) || fail 'freehand is not on PATH.'
+            printf -v command '%q -c' "$freehand_bin"
+            start_terminal basecamp "$basecamp" "$command" "$action"
+        fi
+        enter basecamp
+        ;;
+    help|-h|--help) usage ;;
+    start)
+        [[ $# -eq 3 || $# -eq 4 ]] || { usage >&2; exit 2; }
+        name=$2
+        valid_name "$name"
+        [[ $name != basecamp ]] || fail 'The coordinator name is reserved; run camp with no arguments.'
+        [[ -d $3 ]] || fail "Directory does not exist: $3"
+        cwd=$(cd -- "$3" && pwd -P)
+        tm has-session -t "=$name" 2>/dev/null && fail "Worker $name already exists; open it instead."
+        freehand_bin=$(command -v freehand) || fail 'freehand is not on PATH.'
+        printf -v command '%q' "$freehand_bin"
+        if [[ $# -eq 4 ]]; then
+            [[ -n $4 ]] || fail 'Task must not be empty.'
+            [[ $4 != -* ]] || fail 'A starting task must not begin with a dash; open the worker and enter it there.'
+            case $4 in
+                login|logout|status|models|sessions|trace|skills|mcp|acp|web|stats|doctor|gc|update|check)
+                    fail 'Task matches a Freehand command; open the worker and enter it there.' ;;
+            esac
+            printf -v task ' %q' "$4"
+            command+=$task
+        fi
+        start_terminal "$name" "$cwd" "$command"
+        printf 'Started %s in %s\nOpen: %s open %s\n' "$name" "$cwd" "$0" "$name"
+        ;;
+    list)
+        [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+        if ! tm list-sessions -F '#{session_name}' >/dev/null 2>&1; then
+            printf 'No workers on tmux server %s.\n' "$socket"
+            exit 0
+        fi
+        tm list-panes -a -F $'#{session_name}\t#{?pane_dead,exited,open}\t#{pane_current_path}\t#{pane_current_command}'
+        ;;
+    open)
+        [[ $# -eq 2 ]] || { usage >&2; exit 2; }
+        require_worker "$2"
+        enter "$2"
+        ;;
+    read)
+        [[ $# -eq 2 || $# -eq 3 ]] || { usage >&2; exit 2; }
+        require_worker "$2"
+        lines=${3:-120}
+        [[ $lines =~ ^[1-9][0-9]*$ && ${#lines} -le 5 ]] || fail 'LINES must be from 1 to 10000.'
+        (( lines <= 10000 )) || fail 'LINES must be from 1 to 10000.'
+        tm capture-pane -p -J -t "=$2:0.0" -S "-$lines"
+        ;;
+    send)
+        [[ $# -eq 3 ]] || { usage >&2; exit 2; }
+        require_worker "$2"
+        [[ -n $3 ]] || fail 'Message must not be empty.'
+        [[ $(tm display-message -p -t "=$2:0.0" '#{pane_dead}') == 0 ]] || fail 'Worker process has exited.'
+        buffer="camp-$$-$RANDOM"
+        trap 'tm delete-buffer -b "$buffer" 2>/dev/null || true' EXIT
+        printf '%s' "$3" | tm load-buffer -b "$buffer" -
+        tm paste-buffer -p -d -b "$buffer" -t "=$2:0.0"
+        tm send-keys -t "=$2:0.0" Enter
+        printf 'Sent message to %s; inspect its reply with camp read or camp open.\n' "$2"
+        ;;
+    close)
+        [[ $# -eq 2 ]] || { usage >&2; exit 2; }
+        require_worker "$2"
+        [[ $(tm display-message -p -t "=$2:0.0" '#{pane_dead}') == 1 ]] || fail 'Worker is still open; quit Freehand in its terminal first.'
+        tm kill-session -t "=$2"
+        printf 'Closed terminal %s. Its saved Freehand session is unchanged.\n' "$2"
+        ;;
+    *) usage >&2; exit 2 ;;
+esac
